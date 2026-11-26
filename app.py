@@ -25,6 +25,109 @@ def load_model(path: str, modified_ns: int):
     return model, Lock()
 
 
+def video_demo(model_exists: bool, modified_ns: int, confidence: float,
+               image_size: int, device: str, show_confidence: bool) -> None:
+    from video_inference import MAX_VIDEO_BYTES, VIDEO_EXTENSIONS, predict_video
+
+    source = st.file_uploader(
+        "Pilih video ruangan", type=sorted(ext.lstrip(".") for ext in VIDEO_EXTENSIONS),
+        max_upload_size=100,
+        help="Maksimal 100 MB, 60 detik, 60 FPS, dan resolusi 4K. Gunakan klip pendek untuk demo CPU.",
+    )
+    st.caption("Setiap frame dianalisis. Hasil MP4 tanpa audio, dengan sisi terpanjang maksimal 1280 piksel.")
+    if source is None:
+        st.session_state.pop("last_video_analysis", None)
+        st.info("Pilih video untuk memulai deteksi.")
+        return
+    data = source.getvalue()
+    if not data or len(data) > MAX_VIDEO_BYTES:
+        st.session_state.pop("last_video_analysis", None)
+        st.error("Video harus berisi data dan berukuran maksimal 100 MB.")
+        return
+    fingerprint = (hashlib.sha256(data).hexdigest(), source.name, confidence, image_size,
+                   device, show_confidence, modified_ns)
+    previous = st.session_state.get("last_video_analysis")
+    if previous and previous["fingerprint"] != fingerprint:
+        st.session_state.pop("last_video_analysis", None)
+
+    input_column, output_column = st.columns(2, gap="large")
+    with input_column:
+        st.subheader("Video masukan")
+        st.caption(f"{source.name} | {len(data) / (1024 * 1024):.1f} MB")
+        st.caption("Pratinjau hasil tersedia setelah pemrosesan. Proses CPU bisa lebih lama dari durasi video.")
+        run = st.button("Jalankan deteksi video", type="primary", disabled=not model_exists,
+                        width="stretch")
+
+    if run:
+        progress_bar = st.progress(0, text="Menyiapkan model...")
+        try:
+            model, lock = load_model(str(MODEL_PATH), modified_ns)
+            import torch
+
+            selected_device = "0" if device == "Otomatis" and torch.cuda.is_available() else "cpu"
+
+            def show_progress(done: int, total: int) -> None:
+                if done == 1 or done % 5 == 0 or done >= total:
+                    progress_bar.progress(min(done / total, 1.0),
+                                          text=f"Menganalisis frame {done} dari {total}")
+
+            output = predict_video(model, lock, data, source.name, confidence, image_size,
+                                   selected_device, show_confidence, progress=show_progress)
+            st.session_state.last_video_analysis = {"fingerprint": fingerprint, "output": output}
+        except ValueError as error:
+            st.session_state.pop("last_video_analysis", None)
+            st.error(str(error))
+        except Exception as error:
+            logging.exception("Inferensi video kursi gagal")
+            st.session_state.pop("last_video_analysis", None)
+            st.error("Deteksi video gagal. Coba klip MP4 yang lebih pendek atau jalankan ulang run.bat.")
+            with st.expander("Detail kesalahan"):
+                st.code(str(error), language="text")
+        finally:
+            progress_bar.empty()
+
+    analysis = st.session_state.get("last_video_analysis")
+    with output_column:
+        st.subheader("Hasil deteksi video")
+        if analysis is None:
+            st.info("Klik Jalankan deteksi video untuk memproses klip.")
+            return
+        output = analysis["output"]
+        st.video(output["video"], format="video/mp4")
+        st.caption("Hijau: kursi kosong. Cokelat: kursi terisi.")
+        st.caption(f"{output['frames_processed']} frame | {output['duration_seconds']:.2f} detik | "
+                   f"Proses {output['elapsed_seconds']:.2f} detik | {output['device']}")
+
+    st.divider()
+    st.subheader("Ringkasan frame terakhir")
+    summary = output["summary"]
+    columns = st.columns(4)
+    for column, label, value in zip(
+        columns,
+        ["Kursi terdeteksi", "Kursi kosong", "Kursi terisi", "Keterisian terdeteksi"],
+        [summary["total"], summary["empty"], summary["occupied"],
+         f"{summary['occupancy']:.0%}" if summary["occupancy"] is not None else "Belum ada"],
+    ):
+        column.metric(label, value)
+    st.caption(f"Jumlah kursi terdeteksi tertinggi dalam satu frame: {output['peak_total']}. "
+               "Hitungan per frame, bukan jumlah kursi unik sepanjang video.")
+    st.caption("Keterisian dihitung dari kursi yang terdeteksi, bukan kapasitas ruangan sebenarnya.")
+    if output["peak_total"] == 0:
+        st.warning("Belum ada kursi terdeteksi. Coba turunkan confidence atau gunakan klip yang lebih jelas.")
+    with st.expander("Data setiap frame"):
+        st.dataframe(pd.DataFrame(output["frame_rows"]), hide_index=True, width="stretch")
+    stem = Path(source.name).stem
+    video_column, csv_column = st.columns(2)
+    video_column.download_button(
+        "Unduh video hasil", output["video"], file_name=f"{stem}_deteksi.mp4",
+        mime="video/mp4", width="stretch",
+    )
+    csv_column.download_button(
+        "Unduh CSV per frame", output["csv"], file_name=f"{stem}_per_frame.csv",
+        mime="text/csv", width="stretch",
+    )
+
+
 def main() -> None:
     st.markdown(
         """<style>
@@ -41,7 +144,7 @@ def main() -> None:
         unsafe_allow_html=True,
     )
     st.title("Deteksi kursi kosong & terisi")
-    st.write("Unggah foto ruangan, jalankan model, lalu periksa ketersediaan kursi yang terdeteksi.")
+    st.write("Unggah foto atau video ruangan, jalankan model, lalu periksa ketersediaan kursi yang terdeteksi.")
 
     model_exists = MODEL_PATH.is_file()
     modified_ns = MODEL_PATH.stat().st_mtime_ns if model_exists else 0
@@ -69,7 +172,12 @@ def main() -> None:
         st.caption("EmptyChair = kursi kosong\n\nOccupiedChair = kursi terisi")
         st.caption("Pemrosesan dilakukan di komputer yang menjalankan aplikasi.")
 
-    source_type = st.radio("Sumber gambar", ["Unggah gambar", "Kamera"], horizontal=True)
+    source_type = st.radio("Sumber input", ["Unggah gambar", "Unggah video", "Kamera"], horizontal=True)
+    if source_type == "Unggah video":
+        st.session_state.pop("last_analysis", None)
+        video_demo(model_exists, modified_ns, confidence, image_size, device, show_confidence)
+        return
+    st.session_state.pop("last_video_analysis", None)
     if source_type == "Unggah gambar":
         source = st.file_uploader(
             "Pilih foto ruangan", type=["jpg", "jpeg", "png", "webp"],
